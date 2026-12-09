@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Linux x64 support: the profiler builds as `libMetreja.Profiler.so` with CMake, the NuGet package ships it, and `flush` works on Linux.
+- Native AOT profiling: `metreja run --aot` samples a Native AOT app with an in-process sampler (preloaded on Linux and macOS, attached from `metreja` on Windows) and `metreja import` converts the samples, an EventPipe `.nettrace`, or `perf script` output into the same NDJSON. macOS support is untested.
 
 ### Fixed
 - `alloc_by_class` counts on macOS: `ULONG` in the non-Windows PAL was 64-bit, so per-class counts from the runtime were read with the wrong stride.

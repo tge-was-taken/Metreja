@@ -297,6 +297,8 @@ Launch an executable with profiler environment variables attached. The profiled 
 | `extra-args` | string[] | — | Additional arguments passed to the executable |
 | `-s`, `--session` | string | — | **Required.** Session ID |
 | `--detach` | bool | `false` | Launch and return immediately (for GUI/long-running apps) |
+| `--aot` | bool | `false` | Profile a Native AOT app with the in-process sampler instead of the CLR profiler |
+| `--sample-interval-us` | uint | `1000` | Sampling interval for `--aot` in microseconds |
 
 ```bash
 metreja run -s a1b2c3 ./bin/Release/net10.0/MyApp
@@ -307,6 +309,40 @@ metreja run -s a1b2c3 --detach ./bin/Release/net10.0/MyGuiApp
 **Auto-merge:** After the process exits, if the output path template contains `{pid}` and multiple trace files were produced (common with `dotnet run`, `dotnet test`, BenchmarkDotNet), they are automatically merged into a single file sorted by timestamp and the per-PID files are deleted. The merged file drops the `{pid}` token from the name (e.g., `trace-abc123_1234.ndjson` + `trace-abc123_5678.ndjson` → `trace-abc123.ndjson`). Skipped in `--detach` mode.
 
 **Exit codes:** Returns the profiled process's exit code, or `1` on setup failure. Auto-merge errors are logged as warnings but do not change the exit code.
+
+#### Native AOT apps
+
+A Native AOT app never loads the CLR profiler, so `run --aot` samples it from a separate sampling thread in the profiler library instead. The library is preloaded with `LD_PRELOAD` on Linux and `DYLD_INSERT_LIBRARIES` on macOS; on Windows `metreja` starts the app suspended and samples it from its own process with `SuspendThread`, `GetThreadContext` and an unwind-data stack walk. No admin rights are needed. After the app exits, `run --aot` converts the samples to the session NDJSON, so `hotspots`, `calltree` and the other analysis commands work unchanged.
+
+```bash
+metreja run -s a1b2c3 --aot ./publish/MyAotApp
+metreja run -s a1b2c3 --aot --sample-interval-us 250 ./publish/MyAotApp -- --port 5000
+```
+
+Publish the app with symbols next to the executable (`StripSymbols=false`; the `.pdb` on Windows, the `.dSYM` on macOS, the `.dbg` or the unstripped ELF on Linux). GC, allocation, exception and contention events are not available on Native AOT through this path; add them with EventPipe by publishing with `<EventSourceSupport>true</EventSourceSupport>` and enabling the events, and `run --aot` merges the EventPipe `.nettrace` with the samples.
+
+Limits: the sampler walks frame pointers, so a method that omits a frame pointer is charged to its caller; a thread is sampled only when it used at least half an interval of CPU since the previous tick, so call counts are observed entries and short runs give few samples. On Windows `--detach` is not supported for CPU sampling.
+
+#### `import`
+
+Convert Native AOT artifacts to session NDJSON. Use it to import a sampler file or EventPipe trace written by a run that was not launched through `metreja run --aot`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `traces` | string[] | — | **Required.** One or more `.samples` files and/or an EventPipe `.nettrace`, or `perf script` output with `--perf` |
+| `-s`, `--session` | string | — | **Required.** Session ID |
+| `--binary` | string | from `.samples` | Native AOT executable whose symbols resolve stack addresses |
+| `--perf` | bool | `false` | Read `perf script -F tid,time,ip,sym` output |
+| `--sample-interval-us` | double | `100` | Sampling interval of the perf recording |
+| `-o`, `--output` | string | session path | Output NDJSON path |
+
+```bash
+metreja import .metreja/output/app_1234.samples -s a1b2c3 --binary ./publish/MyAotApp
+metreja import .metreja/output/*.samples -s a1b2c3 --binary ./publish/MyAotApp
+metreja import perf.script --perf -s a1b2c3 --binary ./publish/MyAotApp
+```
+
+Several `.samples` files of the same executable are merged, which short runs need for a usable sample count.
 
 #### `flush`
 
