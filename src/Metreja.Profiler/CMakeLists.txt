@@ -17,6 +17,11 @@ set(PROFILER_SOURCES
     platform/pal.cpp
 )
 
+# Native AOT sampler (macOS and Windows parts not written yet)
+if(UNIX AND NOT APPLE)
+    list(APPEND PROFILER_SOURCES Sampler.cpp platform/sampler_linux.cpp)
+endif()
+
 # Platform-specific assembly
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" OR CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
     list(APPEND PROFILER_SOURCES arm64/asmhelpers.S)

@@ -36,6 +36,8 @@ internal sealed class TraceImporter
     private readonly Dictionary<string, bool> _filterCache = [];
     private int _pid;
 
+    public int EventCount => _lines.Count;
+
     private sealed class MethodStats
     {
         public long CallCount;
@@ -67,38 +69,15 @@ internal sealed class TraceImporter
     }
 
     /// <summary>
-    /// Imports an EventPipe trace, resolving stack addresses with the binary's symbols.
+    /// Imports an EventPipe trace, resolving stack addresses with the binary's symbols. With includeSamples false,
+    /// SampleProfiler events are skipped because CPU samples come from the native sampler instead.
     /// </summary>
-    public ImportResult ImportNettrace(NettraceTrace trace, ElfSymbolTable symbols)
+    public ImportResult ImportNettrace(NettraceTrace trace, ISymbolTable symbols, bool includeSamples = true)
     {
         _pid = trace.ProcessId;
         var moduleBase = FindModuleBase(trace);
         DebugLog.Write("import", $"events={trace.Events.Count} moduleBase=0x{moduleBase:x} symbols={symbols.FunctionCount}");
-
-        var frameCache = new Dictionary<ulong, Frame?>();
-        Frame? ResolveFrame(ulong ip)
-        {
-            if (frameCache.TryGetValue(ip, out var cached))
-                return cached;
-            Frame? frame = null;
-            var function = symbols.FindFunction(ip - moduleBase);
-            if (function is { } f && _names.ParseMethod(f.Name) is { } method && IsIncluded(method))
-                frame = new Frame(f.Start, method);
-            frameCache[ip] = frame;
-            return frame;
-        }
-
-        Frame[] ResolveStack(ulong[] ips)
-        {
-            // EventPipe stacks are innermost first; caller frames hold return addresses, so look up ip - 1
-            var frames = new List<Frame>(ips.Length);
-            for (var i = ips.Length - 1; i >= 0; i--)
-            {
-                if (ResolveFrame(i == 0 ? ips[i] : ips[i] - 1) is { } frame)
-                    frames.Add(frame);
-            }
-            return [.. frames];
-        }
+        var resolveStack = CreateStackResolver(symbols, moduleBase);
 
         var samples = new List<StackSample>();
         var gcStarts = new Stack<long>();
@@ -115,7 +94,8 @@ internal sealed class TraceImporter
 
             if (e.Provider == SampleProfilerProvider)
             {
-                samples.Add(new StackSample(tsNs, e.ThreadId, ResolveStack(e.Stack)));
+                if (includeSamples)
+                    samples.Add(new StackSample(tsNs, e.ThreadId, resolveStack(e.Stack)));
                 continue;
             }
 
@@ -213,7 +193,7 @@ internal sealed class TraceImporter
                 {
                     var offset = 0;
                     var exType = PayloadReader.ReadUtf16String(payload, ref offset);
-                    var stack = ResolveStack(e.Stack);
+                    var stack = resolveStack(e.Stack);
                     if (stack.Length == 0)
                         break;
                     var method = stack[^1].Method;
@@ -278,6 +258,20 @@ internal sealed class TraceImporter
         }
 
         AddSamples(samples, trace.SampleIntervalNs);
+        return new ImportResult(samples.Count, _lines.Count);
+    }
+
+    /// <summary>
+    /// Imports stacks from the native sampler (METREJA_SAMPLER_OUTPUT).
+    /// </summary>
+    public ImportResult ImportSamples(SampleFile file, ISymbolTable symbols)
+    {
+        if (_pid == 0)
+            _pid = file.ProcessId;
+        DebugLog.Write("import", $"samples={file.Samples.Count} moduleBase=0x{file.ModuleBase:x} symbols={symbols.FunctionCount}");
+        var resolveStack = CreateStackResolver(symbols, file.ModuleBase);
+        var samples = file.Samples.Select(s => new StackSample(s.TsNs, s.Tid, resolveStack(s.Addresses))).ToList();
+        AddSamples(samples, file.IntervalNs);
         return new ImportResult(samples.Count, _lines.Count);
     }
 
@@ -361,10 +355,42 @@ internal sealed class TraceImporter
     }
 
     /// <summary>
+    /// Returns a function that maps an innermost-first address stack to the included frames, outermost first.
+    /// </summary>
+    private Func<ulong[], Frame[]> CreateStackResolver(ISymbolTable symbols, ulong moduleBase)
+    {
+        var frameCache = new Dictionary<ulong, Frame?>();
+        Frame? ResolveFrame(ulong ip)
+        {
+            if (frameCache.TryGetValue(ip, out var cached))
+                return cached;
+            Frame? frame = null;
+            var function = symbols.FindFunction(ip - moduleBase);
+            if (function is { } f && _names.ParseMethod(f.Name) is { } method && IsIncluded(method))
+                frame = new Frame(f.Start, method);
+            frameCache[ip] = frame;
+            return frame;
+        }
+
+        return ips =>
+        {
+            // Caller frames hold return addresses, so look up ip - 1 to stay inside the calling function
+            var frames = new List<Frame>(ips.Length);
+            for (var i = ips.Length - 1; i >= 0; i--)
+            {
+                if (ips[i] > moduleBase && ResolveFrame(i == 0 ? ips[i] : ips[i] - 1) is { } frame)
+                    frames.Add(frame);
+            }
+            return [.. frames];
+        };
+    }
+
+    /// <summary>
     /// Writes the session_metadata line and all converted events sorted by timestamp.
     /// </summary>
     public async Task WriteAsync(string outputPath, CancellationToken cancellationToken)
     {
+        AddStatsLines();
         var startNs = _lines.Count > 0 ? _lines.Min(l => l.TsNs) : 0;
         var metadata = BuildLine(w =>
         {
@@ -405,22 +431,26 @@ internal sealed class TraceImporter
             }
             CloseFrames(open, 0, lastTsNs + intervalNs, thread.Key, emitCalls);
         }
+    }
 
-        if (!Wants("method_stats"))
-            return;
-        foreach (var (method, stats) in _methodStats)
+    private void AddStatsLines()
+    {
+        if (Wants("method_stats"))
         {
-            AddLine(long.MaxValue, w =>
+            foreach (var (method, stats) in _methodStats)
             {
-                w.WriteString("event", "method_stats");
-                WriteCommon(w, 0);
-                WriteMethod(w, method);
-                w.WriteNumber("callCount", stats.CallCount);
-                w.WriteNumber("totalSelfNs", stats.TotalSelfNs);
-                w.WriteNumber("maxSelfNs", stats.MaxSelfNs);
-                w.WriteNumber("totalInclusiveNs", stats.TotalInclusiveNs);
-                w.WriteNumber("maxInclusiveNs", stats.MaxInclusiveNs);
-            });
+                AddLine(long.MaxValue, w =>
+                {
+                    w.WriteString("event", "method_stats");
+                    WriteCommon(w, 0);
+                    WriteMethod(w, method);
+                    w.WriteNumber("callCount", stats.CallCount);
+                    w.WriteNumber("totalSelfNs", stats.TotalSelfNs);
+                    w.WriteNumber("maxSelfNs", stats.MaxSelfNs);
+                    w.WriteNumber("totalInclusiveNs", stats.TotalInclusiveNs);
+                    w.WriteNumber("maxInclusiveNs", stats.MaxInclusiveNs);
+                });
+            }
         }
         if (Wants("exception_stats"))
         {

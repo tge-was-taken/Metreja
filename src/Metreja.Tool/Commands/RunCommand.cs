@@ -20,7 +20,13 @@ public static class RunCommand
 
         var aotOption = new Option<bool>("--aot")
         {
-            Description = "Profile a Native AOT app with its built-in EventPipe (sampled) instead of the CLR profiler"
+            Description = "Profile a Native AOT app: sampled stacks from the native sampler, runtime events from EventPipe"
+        };
+
+        var intervalOption = new Option<uint>("--sample-interval-us")
+        {
+            Description = "Sampling interval for --aot in microseconds",
+            DefaultValueFactory = _ => AotSession.DefaultSampleIntervalUs
         };
 
         var exeArgument = new Argument<string>("exe-path")
@@ -38,6 +44,7 @@ public static class RunCommand
         command.Options.Add(sessionOption);
         command.Options.Add(detachOption);
         command.Options.Add(aotOption);
+        command.Options.Add(intervalOption);
         command.Arguments.Add(exeArgument);
         command.Arguments.Add(extraArgsArgument);
 
@@ -49,12 +56,12 @@ public static class RunCommand
             var exePath = parseResult.GetValue(exeArgument)!;
             var extraArgs = parseResult.GetValue(extraArgsArgument) ?? [];
 
-            // 1. Resolve profiler DLL
-            var absoluteDllPath = aot ? null : ProfilerLocator.ResolveProfilerPath();
-            if (!aot && absoluteDllPath is null)
+            // 1. Resolve profiler DLL (for --aot it holds the sampler)
+            var absoluteDllPath = ProfilerLocator.ResolveProfilerPath();
+            if (absoluteDllPath is null)
                 return 1;
 
-            DebugLog.Write("run", aot ? "profiler: Native AOT EventPipe" : $"profiler: {absoluteDllPath}");
+            DebugLog.Write("run", $"profiler: {absoluteDllPath}{(aot ? " (Native AOT sampler)" : "")}");
 
             // 2. Resolve session config and make output path absolute
             var manager = ConfigManager.Default;
@@ -103,9 +110,14 @@ public static class RunCommand
                 Arguments = string.Join(' ', extraArgs),
                 UseShellExecute = false
             };
+            var aotEnvironment = aot
+                ? AotSession.BuildEnvironment(config, absoluteDllPath, parseResult.GetValue(intervalOption))
+                : [];
             if (aot)
             {
-                foreach (var (name, value) in AotSession.BuildEnvironment(config))
+                // The sampler and EventPipe write into the output directory but do not create it
+                Directory.CreateDirectory(Path.GetDirectoryName(AotSession.GetSamplePath(config, "0"))!);
+                foreach (var (name, value) in aotEnvironment)
                 {
                     DebugLog.Write("run", $"{name}={value}");
                     psi.Environment[name] = value;
@@ -124,7 +136,14 @@ public static class RunCommand
             Process process;
             try
             {
-                process = Process.Start(psi)!;
+                process = aot && OperatingSystem.IsWindows() && AotSession.WantsSamples(config)
+                    ? WindowsLauncher.Start(resolvedExePath, extraArgs, aotEnvironment, absoluteDllPath)
+                    : Process.Start(psi)!;
+            }
+            catch (InvalidOperationException ex) when (aot)
+            {
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                return 1;
             }
             catch (System.ComponentModel.Win32Exception ex)
             {
@@ -148,7 +167,11 @@ public static class RunCommand
             {
                 Console.WriteLine($"Launched with PID {process.Id}");
                 if (aot)
-                    Console.WriteLine($"After it exits: metreja import {AotSession.GetTracePath(config, process.Id.ToString(CultureInfo.InvariantCulture))} -s {session} --binary {resolvedExePath}");
+                {
+                    var pid = process.Id.ToString(CultureInfo.InvariantCulture);
+                    var trace = AotSession.WantsSamples(config) ? AotSession.GetSamplePath(config, pid) : AotSession.GetTracePath(config, pid);
+                    Console.WriteLine($"After it exits: metreja import {trace} -s {session} --binary {resolvedExePath}");
+                }
                 return 0;
             }
 
@@ -194,6 +217,7 @@ public static class RunCommand
                 else
                 {
                     DebugLog.Write("run", "No output files found for session");
+                    Console.Error.WriteLine("Warning: The app wrote no trace. If it is a Native AOT app, run it with --aot.");
                 }
             }
             catch (Exception ex)
@@ -210,23 +234,30 @@ public static class RunCommand
 
     private static async Task<bool> ImportAotTraceAsync(ProfilerConfig config, int pid, string exePath, CancellationToken cancellationToken)
     {
-        var tracePath = AotSession.GetTracePath(config, pid.ToString(CultureInfo.InvariantCulture));
-        if (!File.Exists(tracePath))
+        var pidText = pid.ToString(CultureInfo.InvariantCulture);
+        var samplePath = AotSession.GetSamplePath(config, pidText);
+        var tracePath = AotSession.GetTracePath(config, pidText);
+        var hasSamples = File.Exists(samplePath);
+        var hasTrace = File.Exists(tracePath);
+        if (AotSession.WantsSamples(config) && !hasSamples)
+            Console.Error.WriteLine($"Warning: No sampler output at {samplePath}; the sampler library was not loaded into the app.");
+        if (!hasSamples && !hasTrace)
         {
-            Console.Error.WriteLine($"Error: No EventPipe trace at {tracePath}. Publish the app with <EventSourceSupport>true</EventSourceSupport>.");
+            Console.Error.WriteLine("Error: Nothing to import. For runtime events publish the app with <EventSourceSupport>true</EventSourceSupport>.");
             return false;
         }
 
         var outputPath = NdjsonMerger.ComputeMergedPath(config.Output.Path, config.SessionId);
         try
         {
-            var result = await AotSession.ImportNettraceAsync(tracePath, exePath, config, outputPath, cancellationToken);
+            var result = await AotSession.ImportAsync(hasSamples ? samplePath : null, hasTrace ? tracePath : null,
+                exePath, config, outputPath, cancellationToken);
             Console.Error.WriteLine($"Imported {result.SampleCount} stack samples into {Path.GetFileName(outputPath)}");
             return true;
         }
         catch (InvalidDataException ex)
         {
-            Console.Error.WriteLine($"Error: {ex.Message} Trace kept at {tracePath}.");
+            Console.Error.WriteLine($"Error: {ex.Message} Input kept at {(hasSamples ? samplePath : tracePath)}.");
             return false;
         }
     }

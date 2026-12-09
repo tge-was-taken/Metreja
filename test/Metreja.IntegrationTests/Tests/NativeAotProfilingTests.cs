@@ -7,7 +7,7 @@ using Metreja.Tool.Import;
 namespace Metreja.IntegrationTests.Tests;
 
 /// <summary>
-/// Publishes Metreja.AotTestApp with Native AOT, profiles it through EventPipe and imports the trace.
+/// Publishes Metreja.AotTestApp with Native AOT, profiles it with the native sampler and EventPipe, and imports both.
 /// </summary>
 public sealed class NativeAotProfilingFixture : IAsyncLifetime
 {
@@ -40,17 +40,32 @@ public sealed class NativeAotProfilingFixture : IAsyncLifetime
             Output = new OutputConfig { Path = Path.Combine(TempDir, "{sessionId}_{pid}.ndjson") },
         };
 
-        var binary = Path.Combine(publishDir, "Metreja.AotTestApp");
-        var psi = new ProcessStartInfo(binary) { UseShellExecute = false, RedirectStandardOutput = true };
-        foreach (var (name, value) in AotSession.BuildEnvironment(config))
-            psi.Environment[name] = value;
-        using var process = Process.Start(psi)!;
-        await process.StandardOutput.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        Assert.Equal(0, process.ExitCode);
+        var binary = Path.Combine(publishDir, OperatingSystem.IsWindows() ? "Metreja.AotTestApp.exe" : "Metreja.AotTestApp");
+        var library = ProfilerPrerequisites.GetProfilerDllPath(root);
+        var environment = AotSession.BuildEnvironment(config, library, AotSession.DefaultSampleIntervalUs);
+        int pid;
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = WindowsLauncher.Start(binary, [], environment, library);
+            await process.WaitForExitAsync();
+            Assert.Equal(0, process.ExitCode);
+            pid = process.Id;
+        }
+        else
+        {
+            var psi = new ProcessStartInfo(binary) { UseShellExecute = false, RedirectStandardOutput = true };
+            foreach (var (name, value) in environment)
+                psi.Environment[name] = value;
+            using var process = Process.Start(psi)!;
+            await process.StandardOutput.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            Assert.Equal(0, process.ExitCode);
+            pid = process.Id;
+        }
 
-        var tracePath = AotSession.GetTracePath(config, process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        await AotSession.ImportNettraceAsync(tracePath, binary, config, OutputPath, CancellationToken.None);
+        var pidText = pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        await AotSession.ImportAsync(AotSession.GetSamplePath(config, pidText), AotSession.GetTracePath(config, pidText),
+            binary, config, OutputPath, CancellationToken.None);
         Events = await TraceParser.ParseAsync(OutputPath);
     }
 
@@ -80,12 +95,12 @@ public sealed class NativeAotProfilingFixture : IAsyncLifetime
 }
 
 /// <summary>
-/// Native AOT symbol resolution reads ELF, so these tests run on Linux, once (in the net11.0 test run).
+/// Runs once, in the net11.0 test run, on Linux and Windows. macOS sampling builds but is not verified yet.
 /// </summary>
 public sealed class NativeAotFactAttribute : FactAttribute
 {
     public static string? SkipReason { get; } =
-        !OperatingSystem.IsLinux() ? "Native AOT import reads ELF symbols (Linux only)"
+        OperatingSystem.IsMacOS() ? "Native AOT sampling is not verified on macOS"
         : Environment.Version.Major != 11 ? "Runs once, in the net11.0 test run"
         : null;
 
@@ -102,12 +117,22 @@ public class NativeAotProfilingTests(NativeAotProfilingFixture fixture) : IClass
     {
         var stats = fixture.Events.OfType<MethodStatsEvent>().ToDictionary(e => $"{e.Cls}.{e.M}");
 
-        // EventPipe suspends threads at safe points (mostly P/Invoke transitions here), so self time lands
-        // on Main rather than the Inner loop; only the resolved names and inclusive time are checked
         Assert.Contains("Program.Main", stats.Keys);
         Assert.All(stats.Values, s => Assert.Equal("Metreja.AotTestApp", s.Asm));
         Assert.Equal("Metreja.AotTestApp", stats["Program.Main"].Ns);
         Assert.True(stats["Program.Main"].TotalInclusiveNs > 300_000_000, "expected most of the 500 ms run in Main");
+    }
+
+    [NativeAotFact]
+    public void Import_ChargesSelfTimeToTheLoop()
+    {
+        var stats = fixture.Events.OfType<MethodStatsEvent>().ToDictionary(e => $"{e.Cls}.{e.M}");
+
+        // Inner is a call-free loop that runs for nearly all of the 500 ms; a safe-point biased sampler
+        // (EventPipe on Native AOT) charges it to Program.Main instead
+        var total = stats.Values.Sum(s => s.TotalSelfNs);
+        Assert.True(stats["Workload.Inner"].TotalSelfNs > total * 0.8,
+            $"expected Inner to hold most self time, got {stats["Workload.Inner"].TotalSelfNs} of {total} ns");
     }
 
     [NativeAotFact]

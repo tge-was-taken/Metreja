@@ -6,7 +6,7 @@ namespace Metreja.Tool.Import;
 /// <summary>
 /// Function and MethodTable symbols from the .symtab of a 64-bit little-endian ELF file.
 /// </summary>
-internal sealed class ElfSymbolTable
+internal sealed class ElfSymbolTable : ISymbolTable
 {
     private const uint SectionTypeSymtab = 2;
     private const byte SymbolTypeFunc = 2;
@@ -34,6 +34,10 @@ internal sealed class ElfSymbolTable
 
     public int FunctionCount => _names.Length;
 
+    public void Dispose()
+    {
+    }
+
     /// <summary>
     /// Loads symbols from the binary, or from its NativeAOT debug file (binary.dbg) when the binary is stripped.
     /// </summary>
@@ -49,12 +53,12 @@ internal sealed class ElfSymbolTable
     /// <summary>
     /// Returns the start address and name of the function containing the address, or null.
     /// </summary>
-    public (ulong Start, string Name)? FindFunction(ulong address)
+    public (ulong Start, string Name)? FindFunction(ulong offset)
     {
-        var index = Array.BinarySearch(_starts, address);
+        var index = Array.BinarySearch(_starts, offset);
         if (index < 0)
             index = ~index - 1;
-        if (index < 0 || address >= _ends[index])
+        if (index < 0 || offset >= _ends[index])
             return null;
         return (_starts[index], _names[index]);
     }
@@ -62,7 +66,7 @@ internal sealed class ElfSymbolTable
     /// <summary>
     /// Returns the mangled type name of the MethodTable at the address, or null.
     /// </summary>
-    public string? FindMethodTable(ulong address) => _methodTables.GetValueOrDefault(address);
+    public string? FindMethodTable(ulong offset) => _methodTables.GetValueOrDefault(offset);
 
     private static ElfSymbolTable? TryLoad(string path)
     {
@@ -117,11 +121,19 @@ internal sealed class ElfSymbolTable
 
             if (type == SymbolTypeFunc)
                 functions.Add((value, size, name));
-            else if (name.StartsWith(MethodTablePrefix, StringComparison.Ordinal))
-                methodTables.TryAdd(value, StripLengthPrefix(name[MethodTablePrefix.Length..]));
+            else if (TryGetMethodTableName(name) is { } typeName)
+                methodTables.TryAdd(value, typeName);
         }
 
-        // ILC appends _<n> to overloads after the first; fold them back so overloads aggregate as in JIT traces
+        FoldOverloadSuffixes(functions);
+        return new ElfSymbolTable(functions, methodTables);
+    }
+
+    /// <summary>
+    /// ILC appends _&lt;n&gt; to overloads after the first; folds them back so overloads aggregate as in JIT traces.
+    /// </summary>
+    internal static void FoldOverloadSuffixes(List<(ulong Start, ulong Size, string Name)> functions)
+    {
         var names = functions.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
         for (var i = 0; i < functions.Count; i++)
         {
@@ -133,13 +145,16 @@ internal sealed class ElfSymbolTable
                 functions[i] = functions[i] with { Name = name[..underscore] };
             }
         }
-
-        return new ElfSymbolTable(functions, methodTables);
     }
 
-    // MethodTable symbols use the C++ vtable form _ZTV<length><name>
-    private static string StripLengthPrefix(string name)
+    /// <summary>
+    /// MethodTable symbols use the C++ vtable form _ZTV&lt;length&gt;&lt;name&gt;; returns the name or null.
+    /// </summary>
+    internal static string? TryGetMethodTableName(string symbol)
     {
+        if (!symbol.StartsWith(MethodTablePrefix, StringComparison.Ordinal))
+            return null;
+        var name = symbol[MethodTablePrefix.Length..];
         var digits = 0;
         while (digits < name.Length && char.IsAsciiDigit(name[digits]))
             digits++;

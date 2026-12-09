@@ -11,14 +11,15 @@ public static class ImportCommand
     {
         var sessionOption = SharedOptions.SessionOption();
 
-        var traceArgument = new Argument<string>("trace")
+        var traceArgument = new Argument<string[]>("traces")
         {
-            Description = "EventPipe .nettrace file, or `perf script -F tid,time,ip,sym` output with --perf"
+            Description = "Sampler output (.samples) and/or EventPipe .nettrace of one process, or `perf script -F tid,time,ip,sym` output with --perf",
+            Arity = ArgumentArity.OneOrMore
         };
 
         var binaryOption = new Option<string?>("--binary")
         {
-            Description = "Native AOT executable that wrote the trace (its symbols, or binary.dbg, resolve stack addresses)"
+            Description = "Native AOT executable that wrote the trace; its symbols (or .dbg, .dSYM, .pdb) resolve stack addresses. Default: the path recorded in the .samples file"
         };
 
         var perfOption = new Option<bool>("--perf")
@@ -37,7 +38,7 @@ public static class ImportCommand
             Description = "Output NDJSON path (default: the session's merged output path)"
         };
 
-        var command = new Command("import", "Convert a Native AOT trace (EventPipe .nettrace or perf script) to session NDJSON");
+        var command = new Command("import", "Convert Native AOT traces (sampler output, EventPipe .nettrace or perf script) to session NDJSON");
         command.Options.Add(sessionOption);
         command.Options.Add(binaryOption);
         command.Options.Add(perfOption);
@@ -48,12 +49,15 @@ public static class ImportCommand
         command.SetAction(async (parseResult, cancellationToken) =>
         {
             var session = parseResult.GetValue(sessionOption)!;
-            var tracePath = parseResult.GetValue(traceArgument)!;
+            var tracePaths = parseResult.GetValue(traceArgument)!;
             var binaryPath = parseResult.GetValue(binaryOption);
             var perf = parseResult.GetValue(perfOption);
 
-            if (!EventReader.ValidateFileExists(tracePath, "Trace"))
-                return 1;
+            foreach (var path in tracePaths)
+            {
+                if (!EventReader.ValidateFileExists(path, "Trace"))
+                    return 1;
+            }
 
             var manager = ConfigManager.Default;
             if (!File.Exists(manager.GetSessionPath(session)))
@@ -71,10 +75,13 @@ public static class ImportCommand
                 if (perf)
                 {
                     var intervalNs = (long)(parseResult.GetValue(intervalOption) * 1000);
-                    result = await AotSession.ImportPerfScriptAsync(tracePath, intervalNs, config, outputPath, cancellationToken);
+                    result = await AotSession.ImportPerfScriptAsync(tracePaths[0], intervalNs, config, outputPath, cancellationToken);
                 }
                 else
                 {
+                    var samplePath = tracePaths.FirstOrDefault(SampleFile.IsSampleFile);
+                    var tracePath = tracePaths.FirstOrDefault(p => p != samplePath);
+                    binaryPath ??= samplePath is null ? null : SampleFile.Read(samplePath).ModulePath;
                     if (binaryPath is null)
                     {
                         Console.Error.WriteLine("Error: --binary is required to resolve stack addresses in a .nettrace file");
@@ -82,7 +89,7 @@ public static class ImportCommand
                     }
                     if (!EventReader.ValidateFileExists(binaryPath, "Binary"))
                         return 1;
-                    result = await AotSession.ImportNettraceAsync(tracePath, binaryPath, config, outputPath, cancellationToken);
+                    result = await AotSession.ImportAsync(samplePath, tracePath, binaryPath, config, outputPath, cancellationToken);
                 }
 
                 Console.Error.WriteLine($"Imported {result.SampleCount} stack samples into {result.EventCount} events: {outputPath}");
