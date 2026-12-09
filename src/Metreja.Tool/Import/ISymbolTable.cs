@@ -18,6 +18,22 @@ internal interface ISymbolTable : IDisposable
     string? FindMethodTable(ulong offset);
 }
 
+internal static class MethodTableNames
+{
+    /// <summary>
+    /// The MethodTable of a type is emitted as a C++ vtable symbol: _ZTV&lt;length&gt;&lt;name&gt; (Itanium) or
+    /// ??_7&lt;name&gt;@@6B@ (MSVC). Returns the mangled type name, or null for any other symbol.
+    /// </summary>
+    public static string? FromVtableSymbol(string symbol)
+    {
+        if (ElfSymbolTable.TryGetMethodTableName(symbol) is { } itanium)
+            return itanium;
+        if (symbol.StartsWith("??_7", StringComparison.Ordinal) && symbol.EndsWith("@@6B@", StringComparison.Ordinal))
+            return symbol[4..^5];
+        return null;
+    }
+}
+
 internal static class SymbolTable
 {
     /// <summary>

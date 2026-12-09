@@ -68,20 +68,9 @@ internal sealed class PdbSymbolTable : ISymbolTable
     }
 
     public string? FindMethodTable(ulong offset) =>
-        Lookup(offset) is { Displacement: 0 } symbol ? GetMethodTableName(symbol.Name) : null;
+        Lookup(offset) is { Displacement: 0 } symbol ? MethodTableNames.FromVtableSymbol(symbol.Name) : null;
 
     public void Dispose() => SymCleanup(_session);
-
-    // The MethodTable of a type is emitted as the C++ vtable symbol of a class with the mangled type name
-    internal static string? GetMethodTableName(string symbol)
-    {
-        if (ElfSymbolTable.TryGetMethodTableName(symbol) is { } itanium)
-            return itanium;
-        // MSVC form ??_7<name>@@6B@
-        if (symbol.StartsWith("??_7", StringComparison.Ordinal) && symbol.EndsWith("@@6B@", StringComparison.Ordinal))
-            return symbol[4..^5];
-        return null;
-    }
 
     private (string Name, ulong Displacement, uint Size)? Lookup(ulong offset)
     {
