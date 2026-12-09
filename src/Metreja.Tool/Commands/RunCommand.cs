@@ -1,7 +1,9 @@
 using System.CommandLine;
 using System.Diagnostics;
+using System.Globalization;
 using Metreja.Tool.Analysis;
 using Metreja.Tool.Config;
+using Metreja.Tool.Import;
 
 namespace Metreja.Tool.Commands;
 
@@ -14,6 +16,17 @@ public static class RunCommand
         var detachOption = new Option<bool>("--detach")
         {
             Description = "Launch and return immediately (for GUI/long-running apps)"
+        };
+
+        var aotOption = new Option<bool>("--aot")
+        {
+            Description = "Profile a Native AOT app: sampled stacks from the native sampler, runtime events from EventPipe"
+        };
+
+        var intervalOption = new Option<uint>("--sample-interval-us")
+        {
+            Description = "Sampling interval for --aot in microseconds",
+            DefaultValueFactory = _ => AotSession.DefaultSampleIntervalUs
         };
 
         var exeArgument = new Argument<string>("exe-path")
@@ -30,6 +43,8 @@ public static class RunCommand
         var command = new Command("run", "Launch an executable with profiler environment variables attached");
         command.Options.Add(sessionOption);
         command.Options.Add(detachOption);
+        command.Options.Add(aotOption);
+        command.Options.Add(intervalOption);
         command.Arguments.Add(exeArgument);
         command.Arguments.Add(extraArgsArgument);
 
@@ -37,15 +52,16 @@ public static class RunCommand
         {
             var session = parseResult.GetValue(sessionOption)!;
             var detach = parseResult.GetValue(detachOption);
+            var aot = parseResult.GetValue(aotOption);
             var exePath = parseResult.GetValue(exeArgument)!;
             var extraArgs = parseResult.GetValue(extraArgsArgument) ?? [];
 
-            // 1. Resolve profiler DLL
+            // 1. Resolve profiler DLL (for --aot it holds the sampler)
             var absoluteDllPath = ProfilerLocator.ResolveProfilerPath();
             if (absoluteDllPath is null)
                 return 1;
 
-            DebugLog.Write("run", $"profiler: {absoluteDllPath}");
+            DebugLog.Write("run", $"profiler: {absoluteDllPath}{(aot ? " (Native AOT sampler)" : "")}");
 
             // 2. Resolve session config and make output path absolute
             var manager = ConfigManager.Default;
@@ -94,17 +110,48 @@ public static class RunCommand
                 Arguments = string.Join(' ', extraArgs),
                 UseShellExecute = false
             };
-            psi.Environment["CORECLR_ENABLE_PROFILING"] = "1";
-            psi.Environment["CORECLR_PROFILER"] = MetrejaConstants.ProfilerClsid;
-            psi.Environment["CORECLR_PROFILER_PATH"] = absoluteDllPath;
-            psi.Environment["METREJA_CONFIG"] = absoluteConfigPath;
+            var aotEnvironment = aot
+                ? AotSession.BuildEnvironment(config, absoluteDllPath, parseResult.GetValue(intervalOption))
+                : [];
+            if (aot)
+            {
+                // The sampler and EventPipe write into the output directory but do not create it
+                Directory.CreateDirectory(Path.GetDirectoryName(AotSession.GetSamplePath(config, "0"))!);
+                foreach (var (name, value) in aotEnvironment)
+                {
+                    DebugLog.Write("run", $"{name}={value}");
+                    psi.Environment[name] = value;
+                }
+            }
+            else
+            {
+                psi.Environment["CORECLR_ENABLE_PROFILING"] = "1";
+                psi.Environment["CORECLR_PROFILER"] = MetrejaConstants.ProfilerClsid;
+                psi.Environment["CORECLR_PROFILER_PATH"] = absoluteDllPath;
+                psi.Environment["METREJA_CONFIG"] = absoluteConfigPath;
+            }
+
+            if (aot && detach && OperatingSystem.IsWindows() && AotSession.WantsSamples(config))
+            {
+                Console.Error.WriteLine("Error: On Windows metreja itself samples the app, so --detach cannot be used with --aot CPU sampling.");
+                return 1;
+            }
 
             // 5. Launch
             DebugLog.Write("run", $"launching: {resolvedExePath} {string.Join(' ', extraArgs)}");
             Process process;
+            WindowsSampler? sampler = null;
             try
             {
-                process = Process.Start(psi)!;
+                if (aot && OperatingSystem.IsWindows())
+                    (process, sampler) = AotSession.StartOnWindows(config, resolvedExePath, extraArgs, aotEnvironment, parseResult.GetValue(intervalOption));
+                else
+                    process = Process.Start(psi)!;
+            }
+            catch (InvalidOperationException ex) when (aot)
+            {
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                return 1;
             }
             catch (System.ComponentModel.Win32Exception ex)
             {
@@ -127,6 +174,12 @@ public static class RunCommand
             if (detach)
             {
                 Console.WriteLine($"Launched with PID {process.Id}");
+                if (aot)
+                {
+                    var pid = process.Id.ToString(CultureInfo.InvariantCulture);
+                    var trace = AotSession.WantsSamples(config) ? AotSession.GetSamplePath(config, pid) : AotSession.GetTracePath(config, pid);
+                    Console.WriteLine($"After it exits: metreja import {trace} -s {session} --binary {resolvedExePath}");
+                }
                 return 0;
             }
 
@@ -134,6 +187,11 @@ public static class RunCommand
             await process.WaitForExitAsync(cancellationToken);
             DebugLog.Write("run", $"PID {process.Id} exited with code {process.ExitCode}");
             var processExitCode = process.ExitCode;
+            if (OperatingSystem.IsWindows())
+                sampler?.WaitForExit();
+
+            if (aot)
+                return await ImportAotTraceAsync(config, process.Id, resolvedExePath, cancellationToken) ? processExitCode : 1;
 
             // 6. Auto-merge output files
             try
@@ -169,6 +227,7 @@ public static class RunCommand
                 else
                 {
                     DebugLog.Write("run", "No output files found for session");
+                    Console.Error.WriteLine("Warning: The app wrote no trace. If it is a Native AOT app, run it with --aot.");
                 }
             }
             catch (Exception ex)
@@ -181,5 +240,35 @@ public static class RunCommand
         });
 
         return command;
+    }
+
+    private static async Task<bool> ImportAotTraceAsync(ProfilerConfig config, int pid, string exePath, CancellationToken cancellationToken)
+    {
+        var pidText = pid.ToString(CultureInfo.InvariantCulture);
+        var samplePath = AotSession.GetSamplePath(config, pidText);
+        var tracePath = AotSession.GetTracePath(config, pidText);
+        var hasSamples = File.Exists(samplePath);
+        var hasTrace = File.Exists(tracePath);
+        if (AotSession.WantsSamples(config) && !hasSamples)
+            Console.Error.WriteLine($"Warning: No sampler output at {samplePath}; the sampler library was not loaded into the app.");
+        if (!hasSamples && !hasTrace)
+        {
+            Console.Error.WriteLine("Error: Nothing to import. For runtime events publish the app with <EventSourceSupport>true</EventSourceSupport>.");
+            return false;
+        }
+
+        var outputPath = NdjsonMerger.ComputeMergedPath(config.Output.Path, config.SessionId);
+        try
+        {
+            var result = await AotSession.ImportAsync(hasSamples ? [samplePath] : null, hasTrace ? tracePath : null,
+                exePath, config, outputPath, cancellationToken);
+            Console.Error.WriteLine($"Imported {result.SampleCount} stack samples into {Path.GetFileName(outputPath)}");
+            return true;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message} Input kept at {(hasSamples ? samplePath : tracePath)}.");
+            return false;
+        }
     }
 }

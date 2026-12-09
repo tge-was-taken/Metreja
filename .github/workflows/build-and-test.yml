@@ -94,7 +94,13 @@ jobs:
           path: bin/Release/Metreja.Profiler.dll
 
   build-macos:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
 
     env:
       HUSKY: 0
@@ -144,7 +150,7 @@ jobs:
         if: success() && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v7
         with:
-          name: profiler-macos
+          name: profiler-macos-${{ matrix.arch }}
           path: bin/Release/libMetreja.Profiler.dylib
 
   build-linux:

@@ -104,7 +104,7 @@ metreja calltree .metreja/output/*.ndjson --method "ValidateInventory"
 | `metreja threads` | Per-thread breakdown: call counts, root time, activity windows |
 | `metreja trend` | Method performance trend across periodic stats flush intervals |
 | `metreja check` | CI regression gate: compare two traces, exit non-zero on regression |
-| `metreja run` | Launch an executable with profiler attached; auto-merges multi-PID output files on exit (`--detach` for GUI apps) |
+| `metreja run` | Launch an executable with profiler attached; auto-merges multi-PID output files on exit (`--detach` for GUI apps, `--aot` for Native AOT apps) |
 | `metreja flush` | Trigger manual stats flush on a running profiled process |
 | `metreja list` | List existing profiling sessions |
 | `metreja merge` | Combine multiple trace files into one sorted by timestamp |
@@ -113,6 +113,17 @@ metreja calltree .metreja/output/*.ndjson --method "ValidateInventory"
 All analysis commands support `--format json` for structured machine-readable output and return proper exit codes (0=success, 1=non-success such as error or regression).
 
 For the full CLI reference with all options, see [src/Metreja.Tool/README.md](src/Metreja.Tool/README.md).
+
+### Native AOT apps
+
+Native AOT apps cannot load the CLR profiler, so profile them with `run --aot`. It samples the app's stacks from the profiler library (preloaded on Linux and macOS, attached from `metreja` itself on Windows) and converts the result to the same NDJSON as a JIT run, so every analysis command works unchanged.
+
+```bash
+metreja run -s $SESSION --aot ./publish/MyAotApp -- --serve
+metreja hotspots .metreja/output/*.ndjson --top 10
+```
+
+Publish with symbols next to the executable (`StripSymbols=false`). On Linux, `metreja import --perf` can also convert `perf script` output for higher sample rates. See [src/Metreja.Tool/README.md](src/Metreja.Tool/README.md#native-aot-apps) for details and limits.
 
 ### Event Types
 

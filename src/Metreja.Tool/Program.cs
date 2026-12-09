@@ -33,6 +33,7 @@ rootCommand.Subcommands.Add(MergeCommand.Create());
 rootCommand.Subcommands.Add(ExportCommand.Create());
 rootCommand.Subcommands.Add(ReportCommand.Create());
 rootCommand.Subcommands.Add(FlushCommand.Create());
+rootCommand.Subcommands.Add(ImportCommand.Create());
 
 var parseResult = rootCommand.Parse(args);
 
