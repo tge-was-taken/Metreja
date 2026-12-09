@@ -13,7 +13,7 @@ public static class ImportCommand
 
         var traceArgument = new Argument<string[]>("traces")
         {
-            Description = "Sampler output (.samples) and/or EventPipe .nettrace of one process, or `perf script -F tid,time,ip,sym` output with --perf",
+            Description = "Sampler output (.samples) and/or EventPipe .nettrace of one executable, or `perf script -F tid,time,ip,sym` output with --perf",
             Arity = ArgumentArity.OneOrMore
         };
 
@@ -79,9 +79,9 @@ public static class ImportCommand
                 }
                 else
                 {
-                    var samplePath = tracePaths.FirstOrDefault(SampleFile.IsSampleFile);
-                    var tracePath = tracePaths.FirstOrDefault(p => p != samplePath);
-                    binaryPath ??= samplePath is null ? null : SampleFile.Read(samplePath).ModulePath;
+                    var samplePaths = tracePaths.Where(SampleFile.IsSampleFile).ToArray();
+                    var tracePath = tracePaths.FirstOrDefault(p => !samplePaths.Contains(p));
+                    binaryPath ??= samplePaths.Length == 0 ? null : SampleFile.Read(samplePaths[0]).ModulePath;
                     if (binaryPath is null)
                     {
                         Console.Error.WriteLine("Error: --binary is required to resolve stack addresses in a .nettrace file");
@@ -89,7 +89,7 @@ public static class ImportCommand
                     }
                     if (!EventReader.ValidateFileExists(binaryPath, "Binary"))
                         return 1;
-                    result = await AotSession.ImportAsync(samplePath, tracePath, binaryPath, config, outputPath, cancellationToken);
+                    result = await AotSession.ImportAsync(samplePaths, tracePath, binaryPath, config, outputPath, cancellationToken);
                 }
 
                 Console.Error.WriteLine($"Imported {result.SampleCount} stack samples into {result.EventCount} events: {outputPath}");

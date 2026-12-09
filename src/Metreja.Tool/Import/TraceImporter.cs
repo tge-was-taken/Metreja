@@ -264,15 +264,21 @@ internal sealed class TraceImporter
     /// <summary>
     /// Imports stacks from the native sampler (METREJA_SAMPLER_OUTPUT).
     /// </summary>
-    public ImportResult ImportSamples(SampleFile file, ISymbolTable symbols)
+    public ImportResult ImportSamples(IEnumerable<SampleFile> files, ISymbolTable symbols)
     {
-        if (_pid == 0)
-            _pid = file.ProcessId;
-        DebugLog.Write("import", $"samples={file.Samples.Count} moduleBase=0x{file.ModuleBase:x} symbols={symbols.FunctionCount}");
-        var resolveStack = CreateStackResolver(symbols, file.ModuleBase);
-        var samples = file.Samples.Select(s => new StackSample(s.TsNs, s.Tid, resolveStack(s.Addresses))).ToList();
-        AddSamples(samples, file.IntervalNs);
-        return new ImportResult(samples.Count, _lines.Count);
+        var count = 0;
+        foreach (var file in files)
+        {
+            if (_pid == 0)
+                _pid = file.ProcessId;
+            DebugLog.Write("import", $"samples={file.Samples.Count} moduleBase=0x{file.ModuleBase:x} symbols={symbols.FunctionCount}");
+            var resolveStack = CreateStackResolver(symbols, file.ModuleBase);
+            var samples = file.Samples.Select(s => new StackSample(s.TsNs, s.Tid, resolveStack(s.Addresses))).ToList();
+            // One process per file: closing its threads here keeps the gap to the next file's run out of the timings
+            AddSamples(samples, file.IntervalNs);
+            count += samples.Count;
+        }
+        return new ImportResult(count, _lines.Count);
     }
 
     /// <summary>
