@@ -17,8 +17,10 @@ set(PROFILER_SOURCES
     platform/pal.cpp
 )
 
-# Native AOT sampler (macOS and Windows parts not written yet)
-if(UNIX AND NOT APPLE)
+# Native AOT sampler
+if(APPLE)
+    list(APPEND PROFILER_SOURCES Sampler.cpp platform/sampler_macos.cpp)
+elseif(UNIX)
     list(APPEND PROFILER_SOURCES Sampler.cpp platform/sampler_linux.cpp)
 endif()
 
