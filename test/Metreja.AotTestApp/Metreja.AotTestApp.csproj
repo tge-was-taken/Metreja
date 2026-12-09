@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Metreja.AotTestApp</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Required for Native AOT profiling: EventPipe and symbols for stack resolution -->
+    <EventSourceSupport>true</EventSourceSupport>
+    <StripSymbols>false</StripSymbols>
+  </PropertyGroup>
+
+</Project>

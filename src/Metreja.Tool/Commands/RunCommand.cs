@@ -1,7 +1,9 @@
 using System.CommandLine;
 using System.Diagnostics;
+using System.Globalization;
 using Metreja.Tool.Analysis;
 using Metreja.Tool.Config;
+using Metreja.Tool.Import;
 
 namespace Metreja.Tool.Commands;
 
@@ -14,6 +16,11 @@ public static class RunCommand
         var detachOption = new Option<bool>("--detach")
         {
             Description = "Launch and return immediately (for GUI/long-running apps)"
+        };
+
+        var aotOption = new Option<bool>("--aot")
+        {
+            Description = "Profile a Native AOT app with its built-in EventPipe (sampled) instead of the CLR profiler"
         };
 
         var exeArgument = new Argument<string>("exe-path")
@@ -30,6 +37,7 @@ public static class RunCommand
         var command = new Command("run", "Launch an executable with profiler environment variables attached");
         command.Options.Add(sessionOption);
         command.Options.Add(detachOption);
+        command.Options.Add(aotOption);
         command.Arguments.Add(exeArgument);
         command.Arguments.Add(extraArgsArgument);
 
@@ -37,15 +45,16 @@ public static class RunCommand
         {
             var session = parseResult.GetValue(sessionOption)!;
             var detach = parseResult.GetValue(detachOption);
+            var aot = parseResult.GetValue(aotOption);
             var exePath = parseResult.GetValue(exeArgument)!;
             var extraArgs = parseResult.GetValue(extraArgsArgument) ?? [];
 
             // 1. Resolve profiler DLL
-            var absoluteDllPath = ProfilerLocator.ResolveProfilerPath();
-            if (absoluteDllPath is null)
+            var absoluteDllPath = aot ? null : ProfilerLocator.ResolveProfilerPath();
+            if (!aot && absoluteDllPath is null)
                 return 1;
 
-            DebugLog.Write("run", $"profiler: {absoluteDllPath}");
+            DebugLog.Write("run", aot ? "profiler: Native AOT EventPipe" : $"profiler: {absoluteDllPath}");
 
             // 2. Resolve session config and make output path absolute
             var manager = ConfigManager.Default;
@@ -94,10 +103,21 @@ public static class RunCommand
                 Arguments = string.Join(' ', extraArgs),
                 UseShellExecute = false
             };
-            psi.Environment["CORECLR_ENABLE_PROFILING"] = "1";
-            psi.Environment["CORECLR_PROFILER"] = MetrejaConstants.ProfilerClsid;
-            psi.Environment["CORECLR_PROFILER_PATH"] = absoluteDllPath;
-            psi.Environment["METREJA_CONFIG"] = absoluteConfigPath;
+            if (aot)
+            {
+                foreach (var (name, value) in AotSession.BuildEnvironment(config))
+                {
+                    DebugLog.Write("run", $"{name}={value}");
+                    psi.Environment[name] = value;
+                }
+            }
+            else
+            {
+                psi.Environment["CORECLR_ENABLE_PROFILING"] = "1";
+                psi.Environment["CORECLR_PROFILER"] = MetrejaConstants.ProfilerClsid;
+                psi.Environment["CORECLR_PROFILER_PATH"] = absoluteDllPath;
+                psi.Environment["METREJA_CONFIG"] = absoluteConfigPath;
+            }
 
             // 5. Launch
             DebugLog.Write("run", $"launching: {resolvedExePath} {string.Join(' ', extraArgs)}");
@@ -127,6 +147,8 @@ public static class RunCommand
             if (detach)
             {
                 Console.WriteLine($"Launched with PID {process.Id}");
+                if (aot)
+                    Console.WriteLine($"After it exits: metreja import {AotSession.GetTracePath(config, process.Id.ToString(CultureInfo.InvariantCulture))} -s {session} --binary {resolvedExePath}");
                 return 0;
             }
 
@@ -134,6 +156,9 @@ public static class RunCommand
             await process.WaitForExitAsync(cancellationToken);
             DebugLog.Write("run", $"PID {process.Id} exited with code {process.ExitCode}");
             var processExitCode = process.ExitCode;
+
+            if (aot)
+                return await ImportAotTraceAsync(config, process.Id, resolvedExePath, cancellationToken) ? processExitCode : 1;
 
             // 6. Auto-merge output files
             try
@@ -181,5 +206,28 @@ public static class RunCommand
         });
 
         return command;
+    }
+
+    private static async Task<bool> ImportAotTraceAsync(ProfilerConfig config, int pid, string exePath, CancellationToken cancellationToken)
+    {
+        var tracePath = AotSession.GetTracePath(config, pid.ToString(CultureInfo.InvariantCulture));
+        if (!File.Exists(tracePath))
+        {
+            Console.Error.WriteLine($"Error: No EventPipe trace at {tracePath}. Publish the app with <EventSourceSupport>true</EventSourceSupport>.");
+            return false;
+        }
+
+        var outputPath = NdjsonMerger.ComputeMergedPath(config.Output.Path, config.SessionId);
+        try
+        {
+            var result = await AotSession.ImportNettraceAsync(tracePath, exePath, config, outputPath, cancellationToken);
+            Console.Error.WriteLine($"Imported {result.SampleCount} stack samples into {Path.GetFileName(outputPath)}");
+            return true;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message} Trace kept at {tracePath}.");
+            return false;
+        }
     }
 }
