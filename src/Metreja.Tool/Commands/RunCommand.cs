@@ -131,14 +131,22 @@ public static class RunCommand
                 psi.Environment["METREJA_CONFIG"] = absoluteConfigPath;
             }
 
+            if (aot && detach && OperatingSystem.IsWindows() && AotSession.WantsSamples(config))
+            {
+                Console.Error.WriteLine("Error: On Windows metreja itself samples the app, so --detach cannot be used with --aot CPU sampling.");
+                return 1;
+            }
+
             // 5. Launch
             DebugLog.Write("run", $"launching: {resolvedExePath} {string.Join(' ', extraArgs)}");
             Process process;
+            WindowsSampler? sampler = null;
             try
             {
-                process = aot && OperatingSystem.IsWindows() && AotSession.WantsSamples(config)
-                    ? WindowsLauncher.Start(resolvedExePath, extraArgs, aotEnvironment, absoluteDllPath)
-                    : Process.Start(psi)!;
+                if (aot && OperatingSystem.IsWindows())
+                    (process, sampler) = AotSession.StartOnWindows(config, resolvedExePath, extraArgs, aotEnvironment, parseResult.GetValue(intervalOption));
+                else
+                    process = Process.Start(psi)!;
             }
             catch (InvalidOperationException ex) when (aot)
             {
@@ -179,6 +187,8 @@ public static class RunCommand
             await process.WaitForExitAsync(cancellationToken);
             DebugLog.Write("run", $"PID {process.Id} exited with code {process.ExitCode}");
             var processExitCode = process.ExitCode;
+            if (OperatingSystem.IsWindows())
+                sampler?.WaitForExit();
 
             if (aot)
                 return await ImportAotTraceAsync(config, process.Id, resolvedExePath, cancellationToken) ? processExitCode : 1;
@@ -250,7 +260,7 @@ public static class RunCommand
         var outputPath = NdjsonMerger.ComputeMergedPath(config.Output.Path, config.SessionId);
         try
         {
-            var result = await AotSession.ImportAsync(hasSamples ? samplePath : null, hasTrace ? tracePath : null,
+            var result = await AotSession.ImportAsync(hasSamples ? [samplePath] : null, hasTrace ? tracePath : null,
                 exePath, config, outputPath, cancellationToken);
             Console.Error.WriteLine($"Imported {result.SampleCount} stack samples into {Path.GetFileName(outputPath)}");
             return true;

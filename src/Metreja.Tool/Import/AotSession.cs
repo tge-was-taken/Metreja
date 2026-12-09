@@ -1,11 +1,14 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.Versioning;
 using Metreja.Tool.Config;
 
 namespace Metreja.Tool.Import;
 
 /// <summary>
 /// Profiling for Native AOT apps, which cannot load the CLR profiler. CPU samples come from the native sampler in
-/// the profiler library, loaded into the app with LD_PRELOAD, DYLD_INSERT_LIBRARIES or (Windows) a remote LoadLibrary.
+/// the profiler library, loaded into the app with LD_PRELOAD or DYLD_INSERT_LIBRARIES, or on Windows from
+/// <see cref="WindowsSampler"/> in this process.
 /// GC, allocation, exception and contention events come from the app's own EventPipe .nettrace. Both files are
 /// converted to NDJSON after exit.
 /// </summary>
@@ -33,13 +36,12 @@ internal static class AotSession
 
     /// <summary>
     /// Environment for the app: sampler settings and the library preload on Linux and macOS, and an EventPipe
-    /// startup configuration when the session wants runtime events. Windows loads the library with
-    /// <see cref="WindowsLauncher"/> instead of a preload variable.
+    /// startup configuration when the session wants runtime events. Windows samples with <see cref="StartOnWindows"/>.
     /// </summary>
     public static Dictionary<string, string> BuildEnvironment(ProfilerConfig config, string libraryPath, uint sampleIntervalUs)
     {
         var environment = new Dictionary<string, string>();
-        if (WantsSamples(config))
+        if (WantsSamples(config) && !OperatingSystem.IsWindows())
         {
             environment["METREJA_SAMPLER_OUTPUT"] = GetSamplePath(config, "{pid}");
             environment["METREJA_SAMPLE_INTERVAL_US"] = sampleIntervalUs.ToString(CultureInfo.InvariantCulture);
@@ -71,20 +73,41 @@ internal static class AotSession
     }
 
     /// <summary>
-    /// Converts the sampler output and/or .nettrace of one process to NDJSON at the output path.
-    /// Either path may be null; with both, CPU samples come from the sampler file only.
+    /// Starts the app suspended, attaches the sampler when the session wants CPU samples, and resumes it.
+    /// Wait for the sampler after the process exits so the sample file is complete.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    public static (Process Process, WindowsSampler? Sampler) StartOnWindows(ProfilerConfig config, string exePath,
+        IEnumerable<string> arguments, IReadOnlyDictionary<string, string> environment, uint sampleIntervalUs)
+    {
+        WindowsSampler? sampler = null;
+        var process = WindowsLauncher.Start(exePath, arguments, environment, pid =>
+        {
+            if (WantsSamples(config))
+            {
+                var path = GetSamplePath(config, pid.ToString(CultureInfo.InvariantCulture));
+                sampler = WindowsSampler.Start(pid, Path.GetFullPath(exePath), path, sampleIntervalUs);
+            }
+        });
+        return (process, sampler);
+    }
+
+    /// <summary>
+    /// Converts sampler output and/or .nettrace files to NDJSON at the output path. All sample files come from the same
+    /// executable and are merged, which short runs need to get a useful sample count. The trace may be null; with both,
+    /// CPU samples come from the sampler files only.
     /// </summary>
     public static async Task<ImportResult> ImportAsync(
-        string? samplePath, string? tracePath, string binaryPath, ProfilerConfig config, string outputPath,
+        IReadOnlyList<string>? samplePaths, string? tracePath, string binaryPath, ProfilerConfig config, string outputPath,
         CancellationToken cancellationToken)
     {
         using var symbols = SymbolTable.Load(binaryPath);
         var importer = new TraceImporter(config);
         var sampleCount = 0;
-        if (samplePath is not null)
-            sampleCount += importer.ImportSamples(SampleFile.Read(samplePath), symbols).SampleCount;
+        if (samplePaths is { Count: > 0 })
+            sampleCount += importer.ImportSamples(samplePaths.Select(SampleFile.Read), symbols).SampleCount;
         if (tracePath is not null)
-            sampleCount += importer.ImportNettrace(NettraceReader.Read(tracePath), symbols, includeSamples: samplePath is null).SampleCount;
+            sampleCount += importer.ImportNettrace(NettraceReader.Read(tracePath), symbols, includeSamples: samplePaths is not { Count: > 0 }).SampleCount;
         await importer.WriteAsync(outputPath, cancellationToken);
         return new ImportResult(sampleCount, importer.EventCount);
     }

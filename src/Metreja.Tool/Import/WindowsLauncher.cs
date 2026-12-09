@@ -7,18 +7,13 @@ using System.Text;
 namespace Metreja.Tool.Import;
 
 /// <summary>
-/// Starts a process suspended, loads a library into it with a remote LoadLibraryW call, then resumes it.
-/// Windows has no preload variable, and a Native AOT app never loads the CLR profiler on its own.
+/// Starts a process suspended so a sampler can attach before its first instruction, then resumes it.
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal static class WindowsLauncher
 {
     private const uint CreateSuspended = 0x4;
     private const uint CreateUnicodeEnvironment = 0x400;
-    private const uint MemCommitReserve = 0x3000;
-    private const uint MemRelease = 0x8000;
-    private const uint PageReadWrite = 0x04;
-    private const uint Infinite = 0xFFFFFFFF;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct StartupInfo
@@ -42,9 +37,11 @@ internal static class WindowsLauncher
     }
 
     /// <summary>
-    /// Starts the executable with the given environment overrides and the library loaded before its first instruction.
+    /// Starts the executable with the given environment overrides and calls beforeResume with its process id while
+    /// it is still suspended.
     /// </summary>
-    public static Process Start(string exePath, IEnumerable<string> arguments, IReadOnlyDictionary<string, string> environment, string libraryPath)
+    public static Process Start(string exePath, IEnumerable<string> arguments, IReadOnlyDictionary<string, string> environment,
+        Action<int> beforeResume)
     {
         var commandLine = new StringBuilder(Quote(exePath));
         foreach (var argument in arguments)
@@ -62,10 +59,10 @@ internal static class WindowsLauncher
 
         try
         {
-            LoadLibrary(info.Process, libraryPath);
             // Opened before the process runs, so its exit code is still available after it exits
             var process = Process.GetProcessById(info.ProcessId);
-            if (ResumeThread(info.Thread) == Infinite)
+            beforeResume(info.ProcessId);
+            if (ResumeThread(info.Thread) == uint.MaxValue)
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
             return process;
         }
@@ -78,40 +75,6 @@ internal static class WindowsLauncher
         {
             CloseHandle(info.Thread);
             CloseHandle(info.Process);
-        }
-    }
-
-    private static void LoadLibrary(IntPtr process, string libraryPath)
-    {
-        var pathBytes = Encoding.Unicode.GetBytes(libraryPath + '\0');
-        var remotePath = VirtualAllocEx(process, IntPtr.Zero, (nuint)pathBytes.Length, MemCommitReserve, PageReadWrite);
-        if (remotePath == IntPtr.Zero)
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        try
-        {
-            if (!WriteProcessMemory(process, remotePath, pathBytes, (nuint)pathBytes.Length, out _))
-                throw new Win32Exception(Marshal.GetLastPInvokeError());
-
-            // kernel32 is mapped at the same address in every process of a boot session
-            var loadLibrary = GetProcAddress(GetModuleHandleW("kernel32.dll"), "LoadLibraryW");
-            var thread = CreateRemoteThread(process, IntPtr.Zero, 0, loadLibrary, remotePath, 0, out _);
-            if (thread == IntPtr.Zero)
-                throw new Win32Exception(Marshal.GetLastPInvokeError());
-            try
-            {
-                _ = WaitForSingleObject(thread, Infinite);
-                // The exit code is the low 32 bits of the module handle; zero means LoadLibraryW failed
-                if (!GetExitCodeThread(thread, out var moduleHandle) || moduleHandle == 0)
-                    throw new InvalidOperationException($"Could not load {libraryPath} into the process.");
-            }
-            finally
-            {
-                CloseHandle(thread);
-            }
-        }
-        finally
-        {
-            VirtualFreeEx(process, remotePath, 0, MemRelease);
         }
     }
 
@@ -155,34 +118,6 @@ internal static class WindowsLauncher
     private static extern bool CreateProcessW(string? applicationName, char[] commandLine, IntPtr processAttributes,
         IntPtr threadAttributes, [MarshalAs(UnmanagedType.Bool)] bool inheritHandles, uint creationFlags, string environment,
         string? currentDirectory, ref StartupInfo startupInfo, out ProcessInformation processInformation);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, nuint size, uint allocationType, uint protect);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool VirtualFreeEx(IntPtr process, IntPtr address, nuint size, uint freeType);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] buffer, nuint size, out nuint written);
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandleW(string moduleName);
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
-    private static extern IntPtr GetProcAddress(IntPtr module, string procName);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr CreateRemoteThread(IntPtr process, IntPtr threadAttributes, nuint stackSize, IntPtr startAddress,
-        IntPtr parameter, uint creationFlags, out uint threadId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetExitCodeThread(IntPtr thread, out uint exitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint ResumeThread(IntPtr thread);

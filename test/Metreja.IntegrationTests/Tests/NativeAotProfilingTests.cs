@@ -46,8 +46,10 @@ public sealed class NativeAotProfilingFixture : IAsyncLifetime
         int pid;
         if (OperatingSystem.IsWindows())
         {
-            using var process = WindowsLauncher.Start(binary, [], environment, library);
+            var (process, sampler) = AotSession.StartOnWindows(config, binary, [], environment, AotSession.DefaultSampleIntervalUs);
+            using var _ = process;
             await process.WaitForExitAsync();
+            sampler?.WaitForExit();
             Assert.Equal(0, process.ExitCode);
             pid = process.Id;
         }
@@ -64,7 +66,7 @@ public sealed class NativeAotProfilingFixture : IAsyncLifetime
         }
 
         var pidText = pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        await AotSession.ImportAsync(AotSession.GetSamplePath(config, pidText), AotSession.GetTracePath(config, pidText),
+        await AotSession.ImportAsync([AotSession.GetSamplePath(config, pidText)], AotSession.GetTracePath(config, pidText),
             binary, config, OutputPath, CancellationToken.None);
         Events = await TraceParser.ParseAsync(OutputPath);
     }
